@@ -18,17 +18,21 @@ const toolTurn = (index: number) => fauxAssistantMessage([
 const again = { name: "again", label: "again", description: "Offline continuation", parameters: Type.Object({}),
 	execute: async () => ({ content: [{ type: "text" as const, text: "Evidence retained" }], details: null }) };
 
-test("research runs past twelve tool turns and delivers only the natural final answer", async () => {
+test("research keeps a twelve-turn budget and writes a brief instead of continuing tool use", async () => {
 	const final = "## Summary\nVerified fixture. [Source](https://example.invalid/evidence)\n\n## Gaps\nNone in this fixture.";
 	const { faux, engine } = scripted([
-		...Array.from({ length: 15 }, (_, index) => fauxAssistantMessage([
+		...Array.from({ length: 12 }, (_, index) => fauxAssistantMessage([
 			fauxText(`Searching ${index}; this is progress only.`),
 			fauxToolCall("web_search", { query: `query_${index}` }, { id: `search_${index}` }),
 		], { stopReason: "toolUse" })),
-		(context) => {
+		(context, options) => {
+			assert.equal(options?.toolChoice, "none");
+			const system = context.messages.find((message) => message.role === "system");
+			assert.equal(typeof system?.content, "string");
+			assert.match(system.content as string, /turn budget is exhausted/);
 			assert.ok(context.messages.some(m => m.role === "user" && m.content === "Original research question"));
-			assert.equal(context.messages.filter(m => m.role === "toolResult").length, 15);
-			assert.match(JSON.stringify(context.messages.at(-1)), /query_14/);
+			assert.equal(context.messages.filter(m => m.role === "toolResult").length, 12);
+			assert.match(JSON.stringify(context.messages), /query_11/);
 			return fauxAssistantMessage(final);
 		},
 	]);
@@ -38,9 +42,10 @@ test("research runs past twelve tool turns and delivers only the natural final a
 		onUsage: () => usage++,
 	});
 	assert.equal(brief, final);
-	assert.equal(faux.state.callCount, 16);
-	assert.equal(queries.length, 15);
-	assert.equal(usage, 16);
+	assert.doesNotMatch(brief, /progress only/);
+	assert.equal(faux.state.callCount, 13);
+	assert.equal(queries.length, 12);
+	assert.equal(usage, 13);
 });
 
 for (const maxTurns of [undefined, 2]) test(`shared runner ${maxTurns === undefined ? "has no default cap" : "enforces an explicit cap"}`, async () => {
