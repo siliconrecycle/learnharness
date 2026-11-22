@@ -1,9 +1,9 @@
 import { Agent, type AgentEvent, type AgentMessage, type AgentTool } from "@earendil-works/pi-agent-core";
-import type { AssistantMessage, ToolResultMessage, Usage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, SimpleStreamOptions, ToolResultMessage, Usage } from "@earendil-works/pi-ai";
 import { randomUUID } from "node:crypto";
 import { APP_IDENTITY, piEngineFor, type PiEngine } from "../models.ts";
 import { usageWasAdmitted } from "../subscription-request-cycle.ts";
-import { workerRequestStream } from "../worker-request-admission.ts";
+import { createWorkerRequestScope } from "../worker-request-admission.ts";
 import { providerEventObserver } from "../provider-events.ts";
 import { backgroundCaptureStream, createBackgroundCapture } from "../background-capture.ts";
 import type { ModelRole } from "../../../config.ts";
@@ -31,8 +31,12 @@ export interface SubagentRunOptions {
 	messages?: AgentMessage[];
 	/** Fresh-run prompt text (mutually exclusive with a continuation). */
 	prompt?: string;
-	/** Max model calls (the old stepCountIs safety net). */
-	maxTurns: number;
+	/** Optional assistant-turn cap. Omitted = run until natural completion or a stop rule. */
+	maxTurns?: number;
+	/** When maxTurns ends on a tool call, take one more request with
+	 * tool_choice "none". The prompt and tools stay unchanged so a live
+	 * provider session can continue. Other agents leave this unset. */
+	concludeOnToolBudget?: boolean;
 	/** Abort mid-model-call (the real-kill semantics). */
 	abortSignal?: AbortSignal;
 	/** Money channel: one call per model request. */
@@ -82,6 +86,11 @@ export async function runSubagent(tools: AgentTool<any, any>[], opts: SubagentRu
 	// Captures have a core-role identity. Explicit plugin engines have no such
 	// role; do not misattribute them or invent a new capture product surface.
 	const capture = opts.role ? createBackgroundCapture({ role: opts.role, runId: sessionId, sourceId: opts.chatId }) : undefined;
+	const requests = opts.bypassWorkerRequestAdmission ? undefined : createWorkerRequestScope(engine.streamFn, opts.abortSignal);
+	// "next" is the single post-budget request. It stays inside this run so
+	// the provider session id does not change.
+	let conclusion: "off" | "next" | "done" = "off";
+	const admitted = requests?.streamFn ?? engine.streamFn;
 	const agent = new Agent({
 		identity: APP_IDENTITY,
 		// One unsaved conversation per invocation, stable through every turn.
@@ -93,10 +102,11 @@ export async function runSubagent(tools: AgentTool<any, any>[], opts: SubagentRu
 			tools,
 			messages: opts.messages ?? [],
 		},
-		streamFn: backgroundCaptureStream(
-			opts.bypassWorkerRequestAdmission ? engine.streamFn : workerRequestStream(engine.streamFn),
-			capture,
-		),
+		streamFn: backgroundCaptureStream((model, context, options) => {
+			if (conclusion !== "next") return admitted(model, context, options);
+			const forced: SimpleStreamOptions = { ...options, toolChoice: "none" };
+			return admitted(model, context, forced);
+		}, capture),
 		prepareRequest: async () => {
 			if (opts.abortSignal?.aborted) throw Object.assign(new Error("aborted"), { name: "AbortError" });
 			await opts.beforeRequest?.();
@@ -106,9 +116,19 @@ export async function runSubagent(tools: AgentTool<any, any>[], opts: SubagentRu
 		// exits before the steering poll, exactly the old boolean-true).
 		finishTurn: (turn) => {
 			turns++;
-			return turns >= opts.maxTurns || opts.shouldStop?.(turn.message, turn.toolResults) === true
-				? { action: "end" }
-				: undefined;
+			if (opts.shouldStop?.(turn.message, turn.toolResults) === true || conclusion === "next") {
+				conclusion = "done";
+				return { action: "end" };
+			}
+			const toolUse = turn.message.content.some((part) => part.type === "toolCall");
+			if (opts.maxTurns !== undefined && turns >= opts.maxTurns) {
+				if (opts.concludeOnToolBudget && toolUse) {
+					conclusion = "next";
+					return { action: "continue" };
+				}
+				return { action: "end" };
+			}
+			return undefined;
 		},
 	});
 
@@ -160,6 +180,7 @@ export async function runSubagent(tools: AgentTool<any, any>[], opts: SubagentRu
 		throw error;
 	} finally {
 		opts.abortSignal?.removeEventListener("abort", onAbort);
+		requests?.close();
 		capture?.finish(runFailure);
 	}
 

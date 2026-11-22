@@ -1,4 +1,3 @@
-import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { Usage } from "@earendil-works/pi-ai";
 import { createWebTools } from "../tools/web.ts";
 import { createPdfReadTools } from "../tools/pdf-read.ts";
@@ -67,6 +66,11 @@ Numbered findings with inline source citations:
 ## Gaps
 What couldn't be answered. Suggested next steps.`;
 
+/** Research tool turns. Hitting this cap ends further tool use; it is not
+ * the last chance to write the brief. Official 0.7.0 leaves other background
+ * agents uncapped. The researcher keeps this explicit budget. */
+export const RESEARCHER_TURN_BUDGET = 12;
+
 export interface ResearcherRunOptions {
 	engine?: PiEngine;
 	/** The search seam (search port wave, 2026-09-20): resolves the LIVE
@@ -90,6 +94,13 @@ export interface ResearcherRunOptions {
  * Run the researcher to completion: isolated context, web tools only, final
  * text = the brief. The engine and search seam are injectable so tests run
  * the loop scripted.
+ *
+ * The turn budget stops further tool use. A budget that ends on a tool call,
+ * including one that also carries progress text, stays in this same run for
+ * one more request with tool_choice "none". That request writes the brief
+ * from material already gathered. The prompt and tools are left unchanged so
+ * a live provider session (Claude Code's parked CLI) can continue. A text
+ * brief produced before or on the last budgeted turn is returned as-is.
  */
 export async function runResearcherAgent(prompt: string, opts: ResearcherRunOptions = {}): Promise<string> {
 	const tools = Object.values(createWebTools(opts.search ?? (() => null)));
@@ -99,7 +110,8 @@ export async function runResearcherAgent(prompt: string, opts: ResearcherRunOpti
 		prompt,
 		engine: opts.engine,
 		systemPrompt: INSTRUCTIONS,
-		maxTurns: 12,
+		maxTurns: RESEARCHER_TURN_BUDGET,
+		concludeOnToolBudget: true,
 		abortSignal: opts.abortSignal,
 		onUsage: opts.onUsage,
 		onToolStart: opts.onToolStart,

@@ -71,6 +71,7 @@ import { persistTurn } from "../src/server/turn-service.ts";
 import { chatStore } from "../src/store/chats.ts";
 import { jobStore } from "../src/store/jobs.ts";
 import { createJobRunner, pdfModelOverride, researchModelOverride } from "../src/agent/subagents/runner.ts";
+import { RESEARCHER_TURN_BUDGET } from "../src/agent/subagents/researcher.ts";
 import { providerKeyMissing, type ModelSlotName } from "../src/core/settings.ts";
 import type { PiEngine } from "../src/agent/models.ts";
 import type { SearchProvider } from "../src/core/search.ts";
@@ -630,6 +631,34 @@ describe("research runner (async protocol §3)", () => {
 		assert.deepEqual(search.queries, ["sigma.js latest version (5)"]);
 	});
 
+	it("progress text on the last budgeted tool turn is not the brief; one conclusion is written", async () => {
+		const chat = chatStore.createChat("Test: budgeted research conclusion"); trackChat(chat.id);
+		const toolCallId = "call-budgeted-research";
+		chatStore.saveMessages(chat.id, nativeToolMessages("which version?", "research", toolCallId, RESEARCH_INPUT));
+		const job = jobStore.createJob({ kind: "research", chatId: chat.id, toolCallId }); trackJob(job.id);
+		const delivery = fakeDeliver(), search = stubSearch();
+		const runner = createJobRunner({ chatStore, jobStore, deliver: delivery.deliver, searchProvider: () => search });
+		researchModelOverride.current = fauxEngine([
+			...Array.from({ length: RESEARCHER_TURN_BUDGET }, (_, index) => fauxAssistantMessage([
+				fauxText("Progress, not the final brief."),
+				fauxToolCall("web_search", { query: `source ${index}` }, { id: `search_${index}` }),
+			], { stopReason: "toolUse" })),
+			fauxAssistantMessage(BRIEF),
+		]);
+		try { await runner.runJob(job.id); }
+		finally { researchModelOverride.current = undefined; }
+		const done = jobStore.getJob(job.id)!;
+		assert.equal(done.status, "done"); assert.equal(done.error, undefined);
+		assert.equal((done.result as ResearchResult).brief, BRIEF);
+		assert.doesNotMatch((done.result as ResearchResult).brief, /Progress, not the final brief/);
+		assert.ok((done.result as ResearchResult).sources.some(source => source.url === "https://www.sigmajs.org/docs"));
+		assert.equal(done.usage?.steps, RESEARCHER_TURN_BUDGET + 1);
+		assert.equal(done.usage?.calls?.length, RESEARCHER_TURN_BUDGET + 1);
+		assert.equal(search.queries.length, RESEARCHER_TURN_BUDGET);
+		assert.equal(delivery.steers.length, 1);
+		assert.ok(delivery.steers[0]!.content.includes(BRIEF));
+	});
+
 	it("a keyless fetch-only researcher still completes and delivers a sourced job result", async () => {
 		const url = "https://example.com/supplied-source";
 		const brief = `## Summary\nVerified supplied source. [Source](${url})\n\n## Sources\n- Source (${url})`;
@@ -664,6 +693,50 @@ describe("research runner (async protocol §3)", () => {
 		assert.ok((done.result as ResearchResult).sources.some((s) => s.url === url));
 		assert.equal(delivery.steers.length, 1);
 		assert.equal(isSubagentFailure("research", done.result as ResearchResult), false);
+	});
+
+	it("a researcher that spends the whole turn budget on tools still returns a brief", async () => {
+		const brief = `## Summary
+The gathered literature says alpha. [Alpha](https://example.com/alpha)
+
+## Gaps
+No further hop after the turn budget.`;
+		const chat = chatStore.createChat("Test: research budget conclusion");
+		trackChat(chat.id);
+		chatStore.saveMessages(chat.id, nativeToolMessages("literature question", "research", "call-budget", RESEARCH_INPUT));
+		const job = jobStore.createJob({ kind: "research", chatId: chat.id, toolCallId: "call-budget" });
+		trackJob(job.id);
+		const delivery = fakeDeliver();
+		const search = stubSearch();
+		const runner = createJobRunner({ chatStore, jobStore, deliver: delivery.deliver, searchProvider: () => search });
+		const steps: FauxResponseStep[] = [];
+		for (let index = 0; index < RESEARCHER_TURN_BUDGET; index++) {
+			steps.push(fauxAssistantMessage(
+				[fauxToolCall("web_search", { query: `facet ${index}` }, { id: `budget-search-${index}` })],
+				{ stopReason: "toolUse" },
+			));
+		}
+		steps.push(fauxAssistantMessage([fauxText(brief)]));
+		researchModelOverride.current = fauxEngine(steps);
+		try {
+			await runner.runJob(job.id);
+		} finally {
+			researchModelOverride.current = undefined;
+		}
+
+		const done = jobStore.getJob(job.id)!;
+		assert.equal(done.status, "done");
+		assert.equal(done.activity, "finished");
+		const result = done.result as ResearchResult;
+		assert.equal(result.brief, brief);
+		assert.doesNotMatch(result.brief, /produced no text/);
+		assert.equal(result.sources[0]?.url, "https://example.com/alpha");
+		assert.equal(isSubagentFailure("research", result), false);
+		assert.equal(search.queries.length, RESEARCHER_TURN_BUDGET);
+		assert.equal(done.usage?.steps, RESEARCHER_TURN_BUDGET + 1);
+		assert.equal(delivery.steers.length, 1);
+		assert.ok(delivery.steers[0]!.content.includes(brief));
+		assert.doesNotMatch(delivery.steers[0]!.content, /Research failed/);
 	});
 
 	it("a failing runner still steers (the teacher learns the outcome) and the job lands error", async () => {
@@ -1461,8 +1534,8 @@ describe("prompt composition", () => {
 		const prober = composeInstructions("prober");
 		assert.ok(!prober.includes("There is no rush"), "the old no-rush framing is retired");
 		assert.ok(
-			prober.includes("every wasted question is resolution the final map doesn't get"),
-			"the efficiency-is-resolution directive is in",
+			prober.includes("for the time and effort they spend answering"),
+			"the probe optimizes evidence for the learner's answering effort",
 		);
 		assert.ok(!prober.includes("Question principles"), "the teach-phase fragment never composes into the prober");
 	});
@@ -1641,9 +1714,9 @@ describe("abort (src/server/jobs.ts abortJob)", () => {
 			// model slots wave: the stamp is the ENGINE's actual model,
 			// provider-qualified — the scripted faux engine here.
 			assert.equal(job.usage!.model, "faux:faux-1");
-			// faux estimates tokens from the prompt/response text — the
-			// pinned fact is that the ONE completed step's spend survived.
-			assert.ok(job.usage!.inputTokens! > 0, "input tokens billed");
+			// This is a fresh faux session; its prompt can be entirely cache writes.
+			assert.ok((job.usage!.inputTokens ?? 0) + (job.usage!.cacheWriteTokens ?? 0) > 0, "the completed step's prompt usage survived");
+			assert.ok(job.usage!.cacheWriteTokens! > 0, "cache writes survived");
 			assert.ok(job.usage!.outputTokens! > 0, "output tokens billed");
 		} finally {
 			researchModelOverride.current = undefined;
