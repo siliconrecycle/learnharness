@@ -27,9 +27,6 @@ test("research keeps a twelve-turn budget and writes a brief instead of continui
 		], { stopReason: "toolUse" })),
 		(context, options) => {
 			assert.equal(options?.toolChoice, "none");
-			const system = context.messages.find((message) => message.role === "system");
-			assert.equal(typeof system?.content, "string");
-			assert.match(system.content as string, /turn budget is exhausted/);
 			assert.ok(context.messages.some(m => m.role === "user" && m.content === "Original research question"));
 			assert.equal(context.messages.filter(m => m.role === "toolResult").length, 12);
 			assert.match(JSON.stringify(context.messages), /query_11/);

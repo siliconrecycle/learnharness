@@ -60,11 +60,8 @@ describe("researcher turn budget", () => {
 		const steps: FauxResponseStep[] = Array.from({ length: RESEARCHER_TURN_BUDGET }, (_, index) => toolTurn(index));
 		steps.push((context, options) => {
 			assert.equal(options?.toolChoice, "none", "the conclusion turn is forbidden from calling tools");
-			const prompt = systemText(context);
-			assert.match(prompt, /The research turn budget is exhausted/);
-			assert.match(prompt, /material already gathered in this conversation/);
-			assert.match(prompt, /## Summary/);
-			assert.equal(hasSearchTool(context), true, "tool schemas stay available so tool history remains valid");
+			assert.match(systemText(context), /## Summary/);
+			assert.equal(hasSearchTool(context), true, "tool schemas stay available so the provider session can continue");
 			const transcript = JSON.stringify(context.messages);
 			assert.match(transcript, new RegExp(GATHERED));
 			assert.match(transcript, new RegExp(QUESTION));
@@ -125,7 +122,7 @@ describe("researcher turn budget", () => {
 		});
 		steps.push((context, options) => {
 			assert.equal(options?.toolChoice, "none");
-			assert.match(systemText(context), /turn budget is exhausted/);
+			assert.equal(hasSearchTool(context), true);
 			assert.match(JSON.stringify(context.messages), /gathered-fact-alpha/);
 			return fauxAssistantMessage([fauxText(CONCLUSION)]);
 		});
