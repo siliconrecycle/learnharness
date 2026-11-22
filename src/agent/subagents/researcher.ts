@@ -1,5 +1,4 @@
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { SimpleStreamOptions, Usage } from "@earendil-works/pi-ai";
+import type { Usage } from "@earendil-works/pi-ai";
 import { createWebTools } from "../tools/web.ts";
 import { createPdfReadTools } from "../tools/pdf-read.ts";
 import type { SearchProvider } from "../../core/search.ts";
@@ -68,16 +67,9 @@ Numbered findings with inline source citations:
 What couldn't be answered. Suggested next steps.`;
 
 /** Research tool turns. Hitting this cap ends further tool use; it is not
- * the last chance to write the brief. */
+ * the last chance to write the brief. Official 0.7.0 leaves other background
+ * agents uncapped. The researcher keeps this explicit budget. */
 export const RESEARCHER_TURN_BUDGET = 12;
-
-/** Appended only on the forced conclusion turn, after the research budget
- * has already been spent. The normal research prompt stays unchanged. */
-const CONCLUSION_INSTRUCTION = `The research turn budget is exhausted. This turn cannot call tools.
-Write the final brief now from material already gathered in this conversation.
-Do not call tools and do not ask for another search or fetch.
-If the evidence is incomplete, say what is missing under ## Gaps. Do not invent sources or facts.
-Your entire reply must be the brief in the required format.`;
 
 export interface ResearcherRunOptions {
 	engine?: PiEngine;
@@ -103,81 +95,29 @@ export interface ResearcherRunOptions {
  * text = the brief. The engine and search seam are injectable so tests run
  * the loop scripted.
  *
- * The turn budget stops further tool use. Official 0.7.0 drops implicit caps
- * for other background agents; the researcher keeps this explicit budget.
- * A budget that ends on a tool call — including one that also carries
- * progress text — used to stop there. With no final brief the runner failed
- * with "the researcher produced no text", and progress text is not a brief.
- * One more model call writes the brief from the transcript already gathered.
- * tool_choice "none" keeps the tool schemas (so the provider still accepts
- * the tool history) while forbidding another tool call.
+ * The turn budget stops further tool use. A budget that ends on a tool call,
+ * including one that also carries progress text, stays in this same run for
+ * one more request with tool_choice "none". That request writes the brief
+ * from material already gathered. The prompt and tools are left unchanged so
+ * a live provider session (Claude Code's parked CLI) can continue. A text
+ * brief produced before or on the last budgeted turn is returned as-is.
  */
 export async function runResearcherAgent(prompt: string, opts: ResearcherRunOptions = {}): Promise<string> {
 	const tools = Object.values(createWebTools(opts.search ?? (() => null)));
 	if (opts.pdfDir) tools.push(...Object.values(createPdfReadTools(opts.pdfDir)));
-	const researched = await runSubagent(tools, {
+	const { text } = await runSubagent(tools, {
 		role: "researcher",
 		prompt,
 		engine: opts.engine,
 		systemPrompt: INSTRUCTIONS,
 		maxTurns: RESEARCHER_TURN_BUDGET,
+		concludeOnToolBudget: true,
 		abortSignal: opts.abortSignal,
 		onUsage: opts.onUsage,
 		onToolStart: opts.onToolStart,
 		chatId: opts.chatId,
 	});
-	if (!budgetEndedOnTools(researched.newMessages)) return researched.text;
-	const conclusion = await runSubagent(tools, {
-		role: "researcher",
-		engine: opts.engine ? forceTextEngine(opts.engine) : undefined,
-		systemPrompt: `${INSTRUCTIONS}\n\n${CONCLUSION_INSTRUCTION}`,
-		messages: transcriptForConclusion(researched.newMessages),
-		maxTurns: 1,
-		abortSignal: opts.abortSignal,
-		onUsage: opts.onUsage,
-		onToolStart: opts.onToolStart,
-		chatId: opts.chatId,
-	});
-	return conclusion.text;
-}
-
-function assistantTurns(messages: AgentMessage[]): number {
-	return messages.reduce((count, message) => count + (message.role === "assistant" ? 1 : 0), 0);
-}
-
-/** True when the research budget was spent and the last model turn still
- * requested tools. Progress text on that turn is not the brief. */
-function budgetEndedOnTools(messages: AgentMessage[]): boolean {
-	if (assistantTurns(messages) < RESEARCHER_TURN_BUDGET) return false;
-	for (let index = messages.length - 1; index >= 0; index--) {
-		const message = messages[index];
-		if (message?.role !== "assistant") continue;
-		return message.content.some((part) => part.type === "toolCall");
-	}
-	return false;
-}
-
-/** continue() rejects a transcript that already ends on the assistant. A
- * tool-budget ending is a tool result and needs no extra cue. */
-function transcriptForConclusion(messages: AgentMessage[]): AgentMessage[] {
-	const last = messages[messages.length - 1];
-	if (last && last.role !== "assistant") return messages;
-	return [...messages, {
-		role: "user",
-		content: "The research turn budget is exhausted. Write the final brief now from the material already gathered. Do not call tools.",
-		timestamp: Date.now(),
-	}];
-}
-
-function forceTextEngine(engine: PiEngine): PiEngine {
-	return {
-		model: engine.model,
-		level: engine.level,
-		streamFn: (model, context, options) => {
-			const forced: SimpleStreamOptions = { ...options, toolChoice: "none" };
-			return engine.streamFn(model, context, forced);
-		},
-	};
+	return text;
 }
 
 export type ResearcherAgent = ReturnType<typeof runResearcherAgent>;

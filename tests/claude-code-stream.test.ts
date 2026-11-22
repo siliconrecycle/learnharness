@@ -1120,9 +1120,11 @@ test("worker releases its only permit before tools but continues in the same Cla
 	await assertCleanedUp(getOnlyCall(calls));
 });
 
-test("uncapped research through normal admission delivers a brief after thirteen Claude tool-use responses", { timeout: 8000 }, async t => {
+test("research through normal admission writes a brief when the twelve-turn budget ends on tools", { timeout: 8000 }, async t => {
 	const scenario: string[] = [];
-	const queries = Array.from({ length: 26 }, (_, index) => `fixture angle ${index + 1}`);
+	// Two tool calls in one Claude response become two Pi turns. Six responses
+	// spend the researcher's twelve-turn budget; the next request is the brief.
+	const queries = Array.from({ length: 12 }, (_, index) => `fixture angle ${index + 1}`);
 	for (let index = 0; index < queries.length; index += 2) {
 		const calls = queries.slice(index, index + 2).map((query, offset) => ({
 			id: `toolu_research_${index + offset}`, name: "web_search", arguments: { query },
@@ -1134,7 +1136,7 @@ test("uncapped research through normal admission delivers a brief after thirteen
 		scenario.push(...source, ...calls.map(callTool));
 	}
 	const url = "https://example.invalid/research-fixture";
-	const brief = `## Summary\nThe offline fixture corroborates the finding.\n\n## Findings\nThe last search corroborates fixture angle 26. [Source](${url})\n\n## Sources\n- [Fixture](${url})\n\n## Gaps\nNo independent sources in this fixture.`;
+	const brief = `## Summary\nThe offline fixture corroborates the finding.\n\n## Findings\nThe last search corroborates fixture angle 12. [Source](${url})\n\n## Sources\n- [Fixture](${url})\n\n## Gaps\nNo independent sources in this fixture.`;
 	scenario.push(
 		streamEvent({ type: "message_start", message: { usage: {} } }),
 		streamEvent({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
@@ -1153,6 +1155,7 @@ test("uncapped research through normal admission delivers a brief after thirteen
 		engine: { model: getModel(), streamFn: (model, context, options) => {
 			const results = context.messages.filter((message): message is ToolResultMessage => message.role === "toolResult");
 			assert.equal(results.length, requests++);
+			assert.equal((options as SimpleStreamOptions | undefined)?.toolChoice, results.length === queries.length ? "none" : undefined);
 			assert.ok(context.messages.some(message => message.role === "user" && message.content === question));
 			if (results.length) {
 				const last = results.at(-1)!;
@@ -1170,8 +1173,8 @@ test("uncapped research through normal admission delivers a brief after thirteen
 	});
 	assert.equal(answer, brief);
 	assert.deepEqual(searched, queries);
-	assert.equal(requests, 27);
-	assert.deepEqual(usage, [...Array.from({ length: 13 }, () => [10, 0]).flat(), 0]);
+	assert.equal(requests, 13);
+	assert.deepEqual(usage, [...Array.from({ length: 6 }, () => [10, 0]).flat(), 0]);
 	await assertCleanedUp(getOnlyCall(calls));
 });
 
