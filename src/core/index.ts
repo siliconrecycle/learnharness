@@ -21,6 +21,7 @@ export * from "./ports.ts";
 export * from "./chains.ts";
 export * from "./source-organization.ts";
 export * from "./source-selection.ts";
+export * from "./session-folders.ts";
 export * from "./source-label.ts";
 export * from "./render-settings.ts";
 
@@ -102,6 +103,7 @@ export * from "./session-markdown.ts";
 // thread lookup and the side model's lesson document. Pure, browser-safe.
 export * from "./side-chat.ts";
 export * from "./plugins.ts";
+export { COMMUNITY_CREDIT_URL, COMMUNITY_SECURITY_URL, COMMUNITY_README_IMAGE_COUNT, communityListingReport, communityReadmeBase, communityReadmeImagePath, communitySource, type CommunityOffer, type CommunityReadme } from "./community-catalog.ts";
 export * from "./plugin-questions.ts";
 export * from "./plugin-problems.ts";
 export * from "./plugin-view-context.ts";
