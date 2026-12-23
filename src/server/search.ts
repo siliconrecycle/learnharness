@@ -9,8 +9,7 @@
  *    store or env — env wins, keyed via server/keys.ts keyValue).
  *  - Setting a key is ALL the user does — auto-detection: explicit
  *    agent.search.engine pins the preference (when several keys are
- *    present the order is Tavily → Brave → Exa → Firecrawl → Ollama →
- *    DeepSeek);
+ *    present the order is Tavily → Brave → Exa → Firecrawl → Ollama → DeepSeek Search);
  *    without a pin, the first keyed engine wins.
  *  - An explicit choice does NOT silently fall back to another engine:
  *    engine pinned but its key missing = honestly unavailable (reason
@@ -212,67 +211,120 @@ export function ollamaProvider(apiKey: string, fetchFn: FetchLike = fetch): Sear
 	};
 }
 
-/** DeepSeek's independent Search API, verified 2026-11-20 against
- *  https://api-docs.deepseek.com/guides/search/ and
- *  https://api-docs.deepseek.com/api/search.md.
- *
- *  POST https://api.deepseek.com/v1/tools/search with the same
- *  DEEPSEEK_API_KEY the model provider already uses. This is not the
- *  server-side model web-tool path, and it does not call
- *  /v1/tools/fetch; page reads stay on web_fetch.
- *
- *  Transport is the injected fetch, the same one the other search
- *  adapters use. Node applies HTTP_PROXY, HTTPS_PROXY, and NO_PROXY to
- *  that fetch only when NODE_USE_ENV_PROXY=1. This adapter does not read
- *  a product proxy setting and does not use web_fetch's undici agent.
- *  A successful response with a non-empty results array is billed by
- *  DeepSeek at $0.75 per 1,000 requests. Empty results, failures, and
- *  timeouts are not billed. The adapter does not retry. */
-export function deepseekProvider(apiKey: string, fetchFn: FetchLike = fetch): SearchProvider {
+const DEEPSEEK_RESPONSE_BYTES = 1024 * 1024;
+const DEEPSEEK_MAX_RESULTS = 50;
+const DEEPSEEK_MAX_URL_CHARS = 2048;
+const DEEPSEEK_MAX_TITLE_CHARS = 500;
+
+class DeepSeekResponseLimitError extends Error {}
+
+/** Bound the decoded stream before parsing; Content-Length may be absent or
+ * refer to compressed bytes. Cancellation also releases a pending read. */
+async function readDeepSeekJson(response: Response, signal: AbortSignal): Promise<unknown> {
+	const reader = response.body?.getReader();
+	if (!reader) throw new SyntaxError("Missing search response body");
+	const cancel = () => { void reader.cancel().catch(() => undefined); };
+	const decoder = new TextDecoder();
+	let bytes = 0;
+	let text = "";
+	signal.addEventListener("abort", cancel, { once: true });
+	try {
+		signal.throwIfAborted();
+		for (;;) {
+			const { done, value } = await reader.read();
+			signal.throwIfAborted();
+			if (done) break;
+			bytes += value.byteLength;
+			if (bytes > DEEPSEEK_RESPONSE_BYTES) throw new DeepSeekResponseLimitError();
+			text += decoder.decode(value, { stream: true });
+		}
+		return JSON.parse(text + decoder.decode());
+	} finally {
+		signal.removeEventListener("abort", cancel);
+		cancel();
+		reader.releaseLock();
+	}
+}
+
+function deepseekAbortError(signal: AbortSignal): Error {
+	const timedOut = signal.reason instanceof DOMException && signal.reason.name === "TimeoutError";
+	// The tool guard uses AbortError for both Stop and its outer deadline.
+	return new Error(timedOut ? "DeepSeek search API timed out" : "DeepSeek search API request cancelled or timed out");
+}
+
+/** Standalone search uses its own credential; no retries or redirects. */
+export function deepseekSearchProvider(
+	apiKey: string,
+	fetchFn: FetchLike = fetch,
+	timeoutMs = 30_000,
+): SearchProvider {
 	return {
-		id: "deepseek",
-		async search(query: string, count: number): Promise<SearchHit[]> {
-			const trimmed = query.trim();
-			const chars = Array.from(trimmed).length;
-			if (chars < 1 || chars > 128) throw new Error("DeepSeek search query must be 1-128 characters");
+		id: "deepseek-search",
+		async search(query: string, count: number, toolSignal?: AbortSignal): Promise<SearchHit[]> {
+			if (toolSignal?.aborted) throw deepseekAbortError(toolSignal);
+			if (typeof query !== "string" || query.length > 20_000 || !query.trim() || [...query].length > 10_000) {
+				throw new Error("DeepSeek search query must be 1 to 10000 characters and cannot be blank");
+			}
+			if (!Number.isFinite(count)) throw new Error("DeepSeek search result count must be finite");
+			const limit = Math.min(DEEPSEEK_MAX_RESULTS, Math.max(1, Math.floor(count)));
+
+			const deadline = AbortSignal.timeout(timeoutMs);
+			const signal = toolSignal ? AbortSignal.any([toolSignal, deadline]) : deadline;
 			let resp: Response;
 			try {
 				resp = await fetchFn("https://api.deepseek.com/v1/tools/search", {
 					method: "POST",
+					redirect: "error",
 					headers: {
 						"content-type": "application/json",
 						authorization: `Bearer ${apiKey}`,
 					},
-					body: JSON.stringify({ query: trimmed, count: boundedSearchCount(count, 50) }),
-					signal: AbortSignal.timeout(30_000),
+					body: JSON.stringify({ query, count: limit, need_content: false }),
+					signal,
 				});
-			} catch (err) {
-				if (isSearchTimeout(err)) throw new Error("DeepSeek search API timed out");
+			} catch {
+				if (signal.aborted) throw deepseekAbortError(signal);
 				throw new Error("DeepSeek search API request failed");
 			}
-			if (!resp.ok) throw new Error(`DeepSeek search API ${resp.status}`);
-			const data = await searchJson(resp, "DeepSeek");
+
+			if (!resp.ok || signal.aborted) {
+				void resp.body?.cancel().catch(() => undefined);
+				if (signal.aborted) throw deepseekAbortError(signal);
+				throw new Error(`DeepSeek search API ${resp.status}`);
+			}
+
+			let data: unknown;
+			try {
+				data = await readDeepSeekJson(resp, signal);
+			} catch (err) {
+				if (signal.aborted) throw deepseekAbortError(signal);
+				if (err instanceof DeepSeekResponseLimitError) throw new Error("DeepSeek search API response is too large");
+				if (err instanceof SyntaxError) throw new Error("DeepSeek search API returned an invalid response");
+				throw new Error("DeepSeek search API request failed");
+			}
 			if (!data || typeof data !== "object" || !Array.isArray((data as { results?: unknown }).results)) {
 				throw new Error("DeepSeek search API returned an invalid response");
 			}
-			return (data as { results: unknown[] }).results.flatMap((result): SearchHit[] => {
-				if (!result || typeof result !== "object") return [];
+
+			const rawResults = (data as { results: unknown[] }).results;
+			if (rawResults.length === 0) return [];
+			const hits: SearchHit[] = [];
+			for (const result of rawResults.slice(0, DEEPSEEK_MAX_RESULTS)) {
+				if (!result || typeof result !== "object") continue;
 				const row = result as { title?: unknown; url?: unknown; snippet?: unknown; summary?: unknown };
-				const snippet = typeof row.snippet === "string" && row.snippet.trim() ? row.snippet : row.summary;
-				return searchHit(row.title, row.url, snippet);
-			});
+				// Drop an overlong URL rather than presenting a different link to the model.
+				if (typeof row.url !== "string" || row.url.length > DEEPSEEK_MAX_URL_CHARS) continue;
+				const primary = typeof row.snippet === "string" && row.snippet.trim() ? row.snippet : undefined;
+				const fallback = typeof row.summary === "string" && row.summary.trim() ? row.summary : undefined;
+				const [hit] = searchHit(row.title, row.url, primary ?? fallback ?? "");
+				if (!hit) continue;
+				hits.push({ ...hit, title: hit.title.slice(0, DEEPSEEK_MAX_TITLE_CHARS) });
+				if (hits.length === limit) break;
+			}
+			if (hits.length === 0) throw new Error("DeepSeek search API returned an invalid response");
+			return hits;
 		},
 	};
-}
-
-function boundedSearchCount(count: number, max: number): number {
-	const n = Math.floor(count);
-	if (!Number.isFinite(n)) return 1;
-	return Math.min(max, Math.max(1, n));
-}
-
-function isSearchTimeout(err: unknown): boolean {
-	return err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
 }
 
 /** Match Exa's bounded result contract for the other new adapters. */
@@ -334,7 +386,7 @@ export function resolveSearchEngineFor(
 	return {
 		available: false,
 		engine: null,
-		reason: "no search engine configured — set a Tavily, Brave, Exa, Firecrawl, or Ollama search API key, or the DeepSeek model key (DEEPSEEK_API_KEY)",
+		reason: "no search engine configured — set a search API key for Tavily, Brave, Exa, Firecrawl, Ollama, or DeepSeek Search",
 		key: null,
 	};
 }
@@ -372,8 +424,8 @@ export function searchProvider(): SearchProvider | null {
 			return firecrawlProvider(resolved.key);
 		case "ollama":
 			return ollamaProvider(resolved.key);
-		case "deepseek":
-			return deepseekProvider(resolved.key);
+		case "deepseek-search":
+			return deepseekSearchProvider(resolved.key);
 		default:
 			return null;
 	}

@@ -11,8 +11,8 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { resolveSearchEngineFor, tavilyProvider, braveProvider, exaProvider, firecrawlProvider, ollamaProvider, deepseekProvider } from "../src/server/search.ts";
-import { DEEPSEEK_SEARCH_BILLING_NOTE, SEARCH_ENGINES, isSearchEngineId, type SearchEngineId } from "../src/core/search.ts";
+import { resolveSearchEngineFor, tavilyProvider, braveProvider, exaProvider, firecrawlProvider, deepseekSearchProvider, ollamaProvider } from "../src/server/search.ts";
+import { SEARCH_ENGINES, isSearchEngineId, type SearchEngineId } from "../src/core/search.ts";
 
 describe("resolveSearchEngineFor (the auto-detect decision)", () => {
 	it("no keys: honestly unavailable, no default", () => {
@@ -285,112 +285,12 @@ describe("ollamaProvider (hosted search only)", () => {
 	});
 });
 
-describe("deepseekProvider (independent Search API, docs verified 2026-11-20)", () => {
-	const key = "sk-deepseek-test-key-0001";
-
-	it("POSTs /v1/tools/search with the model key and normalizes title, url, and snippet", async () => {
-		const provider = deepseekProvider(key, stubFetch({
-			results: [
-				{
-					rerank_score: 2.4,
-					title: "Example",
-					url: "https://example.com/a",
-					snippet: "line1\nline2",
-					summary: "longer summary that must not replace the snippet",
-					content: "page body that search must not return",
-					site_name: "Example",
-				},
-				{ title: "", url: "https://example.com/b", snippet: "   ", summary: "y".repeat(600) },
-				{ url: "https://example.com/c", summary: "summary only" },
-				{ title: "Dropped", snippet: "no url" },
-				{ title: "Script", url: "javascript:alert(1)", snippet: "no" },
-				null,
-			],
-		}, (url, init) => {
-			assert.equal(url, "https://api.deepseek.com/v1/tools/search");
-			assert.equal(init.method, "POST");
-			const headers = init.headers as Record<string, string>;
-			assert.equal(headers.authorization, `Bearer ${key}`);
-			assert.equal(headers["content-type"], "application/json");
-			assert.deepEqual(JSON.parse(init.body as string), {
-				query: "DeepSeek site:example.com",
-				count: 5,
-			});
-			assert.equal(JSON.parse(init.body as string).need_content, undefined);
-			assert.ok(!String(init.body).includes(key));
-			assert.ok(init.signal);
-		}));
-		assert.deepEqual(await provider.search("  DeepSeek site:example.com  ", 5), [
-			{ title: "Example", url: "https://example.com/a", snippet: "line1 line2" },
-			{ title: "https://example.com/b", url: "https://example.com/b", snippet: "y".repeat(500) },
-			{ title: "https://example.com/c", url: "https://example.com/c", snippet: "summary only" },
-		]);
-		assert.equal("fetchPage" in provider, false);
-	});
-
-	it("rejects an empty or over-long query before any request", async () => {
-		let calls = 0;
-		const provider = deepseekProvider(key, async () => {
-			calls += 1;
-			return new Response(JSON.stringify({ results: [] }));
-		});
-		await assert.rejects(provider.search("   ", 5), /DeepSeek search query must be 1-128 characters/);
-		await assert.rejects(provider.search("x".repeat(129), 5), /1-128 characters/);
-		assert.equal(calls, 0);
-		const accepted = await deepseekProvider(key, async (_url, init) => {
-			assert.equal(JSON.parse(init.body as string).query, "😀".repeat(128));
-			return new Response(JSON.stringify({ results: [] }));
-		}).search("😀".repeat(128), 1);
-		assert.deepEqual(accepted, []);
-	});
-
-	it("reports timeout, transport, and upstream failures without the key or response body", async () => {
-		const timeout = deepseekProvider(key, async () => {
-			throw new DOMException(`timed out with ${key}`, "TimeoutError");
-		});
-		await assert.rejects(timeout.search("q", 5), { message: "DeepSeek search API timed out" });
-		const aborted = deepseekProvider(key, async () => {
-			throw new DOMException(`aborted ${key}`, "AbortError");
-		});
-		await assert.rejects(aborted.search("q", 5), { message: "DeepSeek search API timed out" });
-		const offline = deepseekProvider(key, async () => {
-			throw new Error(`connect ECONNREFUSED ${key}`);
-		});
-		await assert.rejects(offline.search("q", 5), { message: "DeepSeek search API request failed" });
-		let calls = 0;
-		const denied = deepseekProvider(key, async () => {
-			calls += 1;
-			return new Response(JSON.stringify({ error: { message: `invalid ${key}`, type: "authentication_error", param: null, code: "invalid_request_error" } }), { status: 401 });
-		});
-		await assert.rejects(denied.search("q", 5), (error: Error) => error.message === "DeepSeek search API 401" && !error.message.includes(key));
-		assert.equal(calls, 1);
-	});
-});
-
-it("DeepSeek stays behind earlier engines unless it is pinned", () => {
-	assert.equal(resolveSearchEngineFor(undefined, { deepseek: "sk-deepseek-test-key-0001" }).engine, "deepseek");
-	assert.match(resolveSearchEngineFor(undefined, { deepseek: "sk-deepseek-test-key-0001" }).reason, /auto/);
-	assert.equal(resolveSearchEngineFor(undefined, { deepseek: "sk-deepseek-test-key-0001", ollama: "ollama-key" }).engine, "ollama");
-	assert.equal(resolveSearchEngineFor(undefined, { deepseek: "sk-deepseek-test-key-0001", tavily: "tvly-key" }).engine, "tavily");
-	assert.equal(resolveSearchEngineFor("deepseek", { deepseek: "sk-deepseek-test-key-0001", tavily: "tvly-key" }).engine, "deepseek");
-	const missing = resolveSearchEngineFor("deepseek", { tavily: "tvly-throwaway-key-00001" });
-	assert.equal(missing.available, false);
-	assert.equal(missing.engine, null);
-	assert.match(missing.reason, /DEEPSEEK_API_KEY/);
-	assert.equal(missing.reason.includes("tvly-throwaway-key-00001"), false);
-});
-
-describe("search catalog and resolution", () => {
+describe("six-engine catalog and resolution", () => {
 	it("pins the approved Automatic order independently of table-driven tests", () => {
-		assert.deepEqual(SEARCH_ENGINES.map(({ id }) => id), ["tavily", "brave", "exa", "firecrawl", "ollama", "deepseek"]);
-		assert.equal(SEARCH_ENGINES.find((engine) => engine.id === "deepseek")?.envVar, "DEEPSEEK_API_KEY");
+		assert.deepEqual(SEARCH_ENGINES.map(({ id }) => id), ["tavily", "brave", "exa", "firecrawl", "ollama", "deepseek-search"]);
 		assert.equal(isSearchEngineId("chatgpt"), false);
-		assert.equal(isSearchEngineId("deepseek"), true);
+		assert.equal(isSearchEngineId("deepseek"), false);
 		for (const value of [null, {}, 1, "", "toString"]) assert.equal(isSearchEngineId(value), false);
-		assert.match(DEEPSEEK_SEARCH_BILLING_NOTE, /\$0\.75 per 1,000 requests/);
-		assert.match(DEEPSEEK_SEARCH_BILLING_NOTE, /DEEPSEEK_API_KEY/);
-		assert.match(DEEPSEEK_SEARCH_BILLING_NOTE, /not billed/);
-		assert.match(DEEPSEEK_SEARCH_BILLING_NOTE, /separate path/);
 	});
 
 	it("resolves every combination of configured keys without changing precedence", () => {
@@ -420,7 +320,7 @@ const NEW_ADAPTERS = [
 	{ label: "Exa", create: exaProvider, body: { results: [] }, field: "numResults", max: 100 },
 	{ label: "Firecrawl", create: firecrawlProvider, body: { success: true, data: { web: [] } }, field: "limit", max: 100 },
 	{ label: "Ollama", create: ollamaProvider, body: { results: [] }, field: "max_results", max: 10 },
-	{ label: "DeepSeek", create: deepseekProvider, body: { results: [] }, field: "count", max: 50 },
+	{ label: "DeepSeek", create: deepseekSearchProvider, body: { results: [] }, field: "count", max: 50 },
 ] as const;
 
 for (const { label, create, body, field, max } of NEW_ADAPTERS) {
@@ -466,4 +366,111 @@ it("Firecrawl drops invalid result rows and normalizes only search descriptions"
 		{ title: "https://example.org", url: "https://example.org", snippet: "x".repeat(500) },
 		{ title: "https://example.com", url: "https://example.com", snippet: "" },
 	]);
+});
+
+describe("DeepSeek standalone search", () => {
+	it("sends only search fields and bounds valid hits in provider order", async () => {
+		const query = '中文 "search" site:example.org lang:en';
+		const url = "https://example.org/";
+		const provider = deepseekSearchProvider("fake-search-key", stubFetch({ results: [
+			null, {}, { url: "file:///private" }, { url: "bad" },
+			{ title: "Title", url, snippet: " one\n two ", summary: "ignored", content: "ignored" },
+			{ url, title: "T".repeat(600), snippet: " ", summary: "文".repeat(600) },
+			{ url: url + "page".repeat(600), title: "overlong URL" },
+			{ url, summary: 4 }, { url, title: "extra" },
+		] }, (endpoint, init) => {
+			assert.equal(endpoint, "https://api.deepseek.com/v1/tools/search");
+			assert.equal(init.method, "POST");
+			assert.equal(init.redirect, "error");
+			assert.ok(init.signal instanceof AbortSignal);
+			assert.deepEqual(init.headers, { authorization: "Bearer fake-search-key", "content-type": "application/json" });
+			assert.deepEqual(JSON.parse(String(init.body)), { query, count: 3, need_content: false });
+		}));
+		assert.deepEqual(await provider.search(query, 3), [
+			{ title: "Title", url, snippet: "one two" },
+			{ title: "T".repeat(500), url, snippet: "文".repeat(500) },
+			{ title: url, url, snippet: "" },
+		]);
+	});
+
+	it("checks Unicode code points before sending and rejects entirely invalid result lists", async () => {
+		let calls = 0;
+		const provider = deepseekSearchProvider("fake", stubFetch({ results: [null, { url: "javascript:void(0)" }] }, () => calls++));
+		const limit = "😀".repeat(10_000);
+		for (const q of ["", " \n", limit + "a"]) await assert.rejects(provider.search(q, 1), /query must/);
+		assert.equal(calls, 0);
+		await assert.rejects(provider.search(limit, 1), /invalid response/);
+		assert.equal(calls, 1);
+	});
+
+	it("rejects non-finite result counts before sending the request", async () => {
+		let calls = 0;
+		const provider = deepseekSearchProvider("fake", stubFetch({ results: [] }, () => calls++));
+		for (const count of [NaN, Infinity, -Infinity]) {
+			await assert.rejects(provider.search("q", count), { message: "DeepSeek search result count must be finite" });
+		}
+		assert.equal(calls, 0);
+	});
+
+	it("stops a response that exceeds the byte limit without a Content-Length", async () => {
+		let cancelled = false;
+		const chunk = new Uint8Array(512 * 1024 + 1).fill(32);
+		const provider = deepseekSearchProvider("fake", async () => new Response(new ReadableStream({
+			start(controller) {
+				controller.enqueue(chunk);
+				controller.enqueue(chunk);
+			},
+			cancel() { cancelled = true; },
+		})));
+		await assert.rejects(provider.search("q", 1), { message: "DeepSeek search API response is too large" });
+		assert.equal(cancelled, true);
+	});
+
+	it("releases a stalled response body when the transport deadline expires", { timeout: 1_000 }, async () => {
+		let cancelled = false;
+		const provider = deepseekSearchProvider("fake", async () => new Response(new ReadableStream({
+			cancel() { cancelled = true; },
+		})), 20);
+		// AbortSignal.timeout uses an unref'd timer; the mock has no real socket.
+		const keepAlive = setTimeout(() => {}, 1_000);
+		try {
+			await assert.rejects(provider.search("q", 1), { message: "DeepSeek search API timed out" });
+			assert.equal(cancelled, true);
+		} finally {
+			clearTimeout(keepAlive);
+		}
+	});
+
+	it("releases a non-success response without reading its body", async () => {
+		let pulled = false;
+		let cancelled = false;
+		const provider = deepseekSearchProvider("fake", async () => new Response(new ReadableStream({
+			pull() { pulled = true; },
+			cancel() { cancelled = true; },
+		}, { highWaterMark: 0 }), { status: 504 }));
+		await assert.rejects(provider.search("q", 1), { message: "DeepSeek search API 504" });
+		assert.equal(pulled, false);
+		assert.equal(cancelled, true);
+	});
+
+	for (const [stage, message] of [
+		["network", "request failed"], ["body interruption", "request failed"],
+		["invalid JSON", "returned an invalid response"], ["400", "400"], ["504", "504"],
+	] as const) {
+		it(`redacts ${stage} without retrying`, async () => {
+			let calls = 0;
+			const secret = "fake-secret";
+			const provider = deepseekSearchProvider(secret, async () => {
+				calls++;
+				if (stage === "network") throw new TypeError(secret);
+				if (stage === "invalid JSON") return new Response(secret);
+				if (stage === "400" || stage === "504") return new Response(secret, { status: Number(stage) });
+				return new Response(new ReadableStream({
+					start(controller) { controller.error(new TypeError(secret)); },
+				}));
+			});
+			await assert.rejects(provider.search("q", 1), { message: `DeepSeek search API ${message}` });
+			assert.equal(calls, 1);
+		});
+	}
 });
